@@ -11,7 +11,7 @@ clean:
 	rm -f order
 
 install: order
-	cp order /usr/local/bin/order
+	mv order /usr/local/bin/order
 
 uninstall:
 	rm -f /usr/local/bin/order

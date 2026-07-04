@@ -68,6 +68,7 @@ int cols = 0;
 bool running = true;
 bool commandMode = false;
 bool helpMode = false; 
+bool showHidden = false;
 std::string command;
 std::atomic<bool> force_redraw{true}; 
 std::string g_out;
@@ -230,7 +231,7 @@ bool isPdf(const std::string &e) { return e == "pdf"; }
 bool isKnownTextFile(const std::string &name) {
     std::string n = name;
     std::transform(n.begin(), n.end(), n.begin(), ::tolower);
-    return n == "makefile" || n == "gnumakefile" || n == "readme" || n == "license" || n == "copying" || n == "todo" || n == "changelog" || n == "install" || n == "news" || n == "authors" || n == "contributing" || n == "security" || n == "codeowners";
+    return n == "makefile" || n == "grub" || n == "grub.cfg" || n == "grub.cg" || n == "gnumakefile" || n == "readme" || n == "license" || n == "copying" || n == "todo" || n == "changelog" || n == "install" || n == "news" || n == "authors" || n == "contributing" || n == "security" || n == "codeowners";
 }
 
 void populatePrecomputed(Entry &e) {
@@ -442,6 +443,7 @@ std::vector<Entry> readDir(const std::string &path) {
     dirent *d;
     while ((d = readdir(dir))) {
         if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")) continue;
+        if (!showHidden && d->d_name[0] == '.') continue;
         Entry e;
         e.name = d->d_name;
         e.path = join(path, e.name);
@@ -481,6 +483,7 @@ std::vector<Entry> readPreviewDir(const std::string &path, int max_items) {
     dirent *d;
     while ((d = readdir(dir))) {
         if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")) continue;
+        if (!showHidden && d->d_name[0] == '.') continue;
         names.push_back(d->d_name);
     }
     closedir(dir);
@@ -821,7 +824,7 @@ void drawHelp(std::string &out) {
     out += "  COMANDOS\r\n\r\n  :       Entrar en modo comando\r\n  :n      Crear archivo\r\n  :r      Renombrar\r\n  :d      Eliminar\r\n";
     out += "  m       Mover\r\n  c       Copiar\r\n  p       Pegar elemento marcado\r\n  /       Buscar recursivamente\r\n  //      Buscar desde origen\r\n";
     out += "  u       Ver última fecha de modificación\r\n  s       Ver tamaño (suma recursiva en carpetas)\r\n";
-    out += "  h       Mostrar/Ocultar esta ayuda\r\n";
+    out += "  h       Mostrar/Ocultar archivos ocultos\r\n";
     out += "  q       Salir\r\n  ESC     Cancelar\r\n\r\n";
     out += "  PROGRAMAS UTILIZADOS\r\n\r\n";
     const char *progs[][2] = {{"Texto", "nvim"}, {"C/C++", "nvim"}, {"Markdown", "nvim"}, {"JSON", "nvim"}, {"YAML", "nvim"}, {"XML", "nvim"}, {"HTML", "nvim"}, {"Makefile", "nvim"}, {"README", "nvim"}, {"LICENSE", "nvim"}, {"Imágenes", "wachar"}, {"PDF", "zathura"}, {"Vídeo", "mpv"}, {"Audio", "mpv"}};
@@ -1204,7 +1207,31 @@ void loop() {
             case 'm': markMove(); break;
             case 'c': markCopy(); break;
             case 'p': paste(); break;
-            case 'h': helpMode = true; force_redraw = true; break; 
+            case 'h': {
+                std::string curName;
+                bool wasDir = false;
+                if (!entries.empty()) {
+                    curName = entries[selected].name;
+                    wasDir = entries[selected].dir;
+                }
+                showHidden = !showHidden;
+                load();
+                if (!curName.empty()) {
+                    bool found = false;
+                    for (size_t i = 0; i < entries.size(); ++i) {
+                        if (entries[i].name == curName && entries[i].dir == wasDir) {
+                            selected = i;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found && selected >= entries.size()) {
+                        selected = entries.empty() ? 0 : entries.size() - 1;
+                    }
+                }
+                force_redraw = true;
+                break;
+            }
             case 'u': infoMode = (infoMode == INFO_DATE) ? INFO_NONE : INFO_DATE; force_redraw = true; break;
             case 's': infoMode = (infoMode == INFO_SIZE) ? INFO_NONE : INFO_SIZE; force_redraw = true; break;
             case KEY_UP: if (selected) selected--; break;

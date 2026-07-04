@@ -29,5 +29,5 @@
 | c | Copiar |
 | m | Mover |
 | p | Pegar |
-| h | Ayuda |
+| h | Ver ocultos |
 | q | Salir |

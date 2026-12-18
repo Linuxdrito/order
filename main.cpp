@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <condition_variable>
 #include <cstdio>
@@ -7,6 +9,7 @@
 #include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
+#include <initializer_list>
 #include <iostream>
 #include <limits.h>
 #include <mutex>
@@ -30,8 +33,6 @@ struct Entry {
   bool link = false;
   off_t size = 0;
   time_t mtime = 0;
-  // --- Precomputed Cache ---
-  std::string ext;
   bool isText = false;
   bool isKnownText = false;
   bool isImg = false;
@@ -72,6 +73,8 @@ bool showHidden = false;
 std::string command;
 std::atomic<bool> force_redraw{true};
 std::string g_out;
+bool confirmMode = false;
+std::string confirmPrompt;
 
 // --- Info Toggles ---
 enum InfoMode { INFO_NONE, INFO_DATE, INFO_SIZE };
@@ -83,8 +86,22 @@ std::mutex sizeMutex;
 std::queue<std::string> sizeQueue;
 std::condition_variable sizeCv;
 std::atomic<bool> workerRunning{true};
+uint64_t sizeGeneration = 0;
+
+// --- Directory Cache ---
+std::unordered_map<std::string, std::vector<Entry>> dirCache;
+const size_t DIR_CACHE_MAX = 64;
 
 // --- Text Preview Cache ---
+struct PreviewCacheEntry {
+  time_t mtime = 0;
+  off_t size = 0;
+  std::vector<std::string> lines;
+};
+std::unordered_map<std::string, PreviewCacheEntry> previewCache;
+const size_t PREVIEW_CACHE_MAX = 32;
+const size_t PREVIEW_MAX_LINES = 512;
+const size_t PREVIEW_MAX_BYTES = 8192;
 std::string cached_preview_path;
 std::vector<std::string> cached_preview_lines;
 
@@ -131,7 +148,8 @@ std::string extension(const std::string &name) {
   if (p == std::string::npos || p == 0)
     return "";
   std::string ext = name.substr(p + 1);
-  std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+  std::transform(ext.begin(), ext.end(), ext.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
   return ext;
 }
 
@@ -151,15 +169,31 @@ std::string formatSize(off_t size) {
   return buf;
 }
 
-std::string formatDate(time_t mtime) {
+const std::string &formatDate(time_t mtime) {
+  static std::unordered_map<time_t, std::string> dateCache;
+  auto it = dateCache.find(mtime);
+  if (it != dateCache.end())
+    return it->second;
+  if (dateCache.size() >= 512)
+    dateCache.clear();
   char buf[64];
-  struct tm *tm_info = localtime(&mtime);
-  strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", tm_info);
-  return buf;
+  struct tm tm_info;
+  if (!localtime_r(&mtime, &tm_info) ||
+      !strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm_info)) {
+    static const std::string fallback = "fecha desconocida";
+    return fallback;
+  }
+  return dateCache[mtime] = buf;
 }
 
 // --- Recursive Size Calculation (Thread Safe) ---
+bool skipSizePath(const std::string &p) {
+  return p == "/proc" || p == "/sys" || p == "/dev" || p == "/run";
+}
+
 off_t getDirectorySizeRec(std::string &path_buf) {
+  if (!workerRunning)
+    return 0;
   DIR *dir = opendir(path_buf.c_str());
   if (!dir)
     return 0;
@@ -169,23 +203,34 @@ off_t getDirectorySizeRec(std::string &path_buf) {
   size_t orig_len = path_buf.size();
 
   while ((d = readdir(dir))) {
-    if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
+    if (!workerRunning)
+      break;
+    if (d->d_name[0] == '.' &&
+        (d->d_name[1] == '\0' ||
+         (d->d_name[1] == '.' && d->d_name[2] == '\0')))
       continue;
 
-    path_buf.push_back('/');
+    if (path_buf.empty() || path_buf.back() != '/')
+      path_buf.push_back('/');
     path_buf.append(d->d_name);
 
-    if (path_buf == "/proc" || path_buf == "/sys" || path_buf == "/dev" ||
-        path_buf == "/run") {
+    if (skipSizePath(path_buf)) {
       path_buf.resize(orig_len);
       continue;
     }
 
-    struct stat st;
-    if (lstat(path_buf.c_str(), &st) == 0) {
-      totalSize += st.st_size;
-      if (S_ISDIR(st.st_mode)) {
-        totalSize += getDirectorySizeRec(path_buf);
+    bool is_dir = d->d_type == DT_DIR;
+    if (is_dir) {
+      totalSize += getDirectorySizeRec(path_buf);
+    } else if (d->d_type != DT_LNK) {
+      struct stat st;
+      if (d->d_type == DT_REG || d->d_type == DT_UNKNOWN) {
+        if (lstat(path_buf.c_str(), &st) == 0) {
+          if (S_ISDIR(st.st_mode))
+            totalSize += getDirectorySizeRec(path_buf);
+          else if (S_ISREG(st.st_mode))
+            totalSize += st.st_size;
+        }
       }
     }
     path_buf.resize(orig_len);
@@ -194,83 +239,127 @@ off_t getDirectorySizeRec(std::string &path_buf) {
   return totalSize;
 }
 
+void invalidateSizeCache() {
+  std::lock_guard<std::mutex> lock(sizeMutex);
+  ++sizeGeneration;
+  dirSizeCache.clear();
+  std::queue<std::string> empty;
+  sizeQueue.swap(empty);
+}
+
 // Hilo secundario para cálculo pesado sin bloquear la UI
 void sizeWorkerThread() {
   while (workerRunning) {
     std::string path;
+    uint64_t generation;
     {
       std::unique_lock<std::mutex> lock(sizeMutex);
       sizeCv.wait(lock, [] { return !sizeQueue.empty() || !workerRunning; });
-      if (!workerRunning && sizeQueue.empty())
+      if (!workerRunning)
         break;
       path = sizeQueue.front();
       sizeQueue.pop();
+      generation = sizeGeneration;
     }
 
     std::string buf;
     buf.reserve(PATH_MAX);
     buf = path;
     off_t total = getDirectorySizeRec(buf);
+    if (!workerRunning)
+      break;
 
     {
       std::lock_guard<std::mutex> lock(sizeMutex);
-      dirSizeCache[path] = total;
+      if (generation == sizeGeneration)
+        dirSizeCache[path] = total;
     }
-    force_redraw = true; // Despertar a la UI
+    force_redraw = true;
   }
 }
 
-std::string getEntrySizeString(const Entry &e) {
+std::string getEntrySizeString(const Entry &e, bool enqueue = false) {
   if (!e.dir)
     return formatSize(e.size);
 
   std::lock_guard<std::mutex> lock(sizeMutex);
-  if (dirSizeCache.count(e.path)) {
-    off_t s = dirSizeCache[e.path];
-    if (s == -1)
+  auto it = dirSizeCache.find(e.path);
+  if (it != dirSizeCache.end()) {
+    if (it->second == -1)
       return ".....";
-    return formatSize(s + e.size);
-  } else {
-    dirSizeCache[e.path] = -1;
-    sizeQueue.push(e.path);
-    sizeCv.notify_one();
-    return "Calculando...";
+    return formatSize(it->second);
   }
+  if (!enqueue)
+    return "—";
+  dirSizeCache[e.path] = -1;
+  sizeQueue.push(e.path);
+  sizeCv.notify_one();
+  return "Calculando...";
 }
 
+bool hasExt(const std::string &e, std::initializer_list<const char *> list) {
+  for (const char *x : list)
+    if (e == x)
+      return true;
+  return false;
+}
 bool isImage(const std::string &e) {
-  return e == "png" || e == "jpg" || e == "jpeg" || e == "bmp" || e == "gif" ||
-         e == "webp";
+  return hasExt(e, {"png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff",
+                    "ico", "avif"});
 }
 bool isText(const std::string &e) {
-  return e == "txt" || e == "cpp" || e == "hpp" || e == "c" || e == "h" ||
-         e == "cc" || e == "hh" || e == "md" || e == "json" || e == "toml" ||
-         e == "yaml" || e == "yml" || e == "ini" || e == "conf" || e == "sh";
+  return hasExt(e, {"txt", "cpp", "hpp", "c", "h", "cc", "hh", "cxx", "hxx",
+                    "md", "markdown", "json", "toml", "yaml", "yml", "ini",
+                    "conf", "cfg", "config", "sh", "bash", "zsh", "fish", "xml",
+                    "html", "htm", "xhtml", "css", "scss", "sass", "less", "js",
+                    "jsx", "mjs", "cjs", "ts", "tsx", "py", "rb", "rs", "go",
+                    "java", "kt", "kts", "cs", "php", "pl", "pm", "lua", "vim",
+                    "el", "clj", "hs", "ml", "sql", "csv", "tsv", "log", "diff",
+                    "patch", "env", "service", "desktop", "cmake", "mk", "mak",
+                    "ninja", "bat", "ps1", "asm", "s", "lisp", "r", "tex", "bib",
+                    "rst", "org", "nix", "zig", "dart", "swift", "scala",
+                    "gradle", "properties", "dockerfile", "just"});
 }
 bool isAudio(const std::string &e) {
-  return e == "mp3" || e == "ogg" || e == "wav" || e == "flac";
+  return hasExt(e, {"mp3", "ogg", "wav", "flac", "aac", "m4a", "opus", "wma"});
 }
 bool isVideo(const std::string &e) {
-  return e == "mp4" || e == "mkv" || e == "avi" || e == "mov" || e == "webm";
+  return hasExt(e, {"mp4", "mkv", "avi", "mov", "webm", "m4v", "flv", "wmv",
+                    "mpg", "mpeg", "3gp"});
 }
 bool isPdf(const std::string &e) { return e == "pdf"; }
+bool equalsCI(const std::string &name, const char *lower) {
+  size_t i = 0;
+  for (; i < name.size() && lower[i]; ++i) {
+    unsigned char c = (unsigned char)name[i];
+    if (c >= 'A' && c <= 'Z')
+      c += 'a' - 'A';
+    if (c != (unsigned char)lower[i])
+      return false;
+  }
+  return i == name.size() && lower[i] == '\0';
+}
 bool isKnownTextFile(const std::string &name) {
-  std::string n = name;
-  std::transform(n.begin(), n.end(), n.begin(), ::tolower);
-  return n == "makefile" || n == "grub" || n == "grub.cfg" || n == "grub.cg" ||
-         n == "gnumakefile" || n == "readme" || n == "license" ||
-         n == "copying" || n == "todo" || n == "changelog" || n == "install" ||
-         n == "news" || n == "authors" || n == "contributing" ||
-         n == "security" || n == "codeowners";
+  static const char *names[] = {
+      "makefile", "gnumakefile", "dockerfile", "containerfile", "vagrantfile",
+      "justfile", "grub", "grub.cfg", "readme", "license", "copying", "todo",
+      "changelog", "install", "news", "authors", "contributing", "security",
+      "codeowners", ".bashrc", ".zshrc", ".profile", ".bash_profile",
+      ".zprofile", ".gitignore", ".gitconfig", ".vimrc", ".xinitrc",
+      ".xresources", ".inputrc", ".tmux.conf", ".npmrc", ".env"};
+  for (const char *n : names)
+    if (equalsCI(name, n))
+      return true;
+  return false;
 }
 
 void populatePrecomputed(Entry &e) {
-  e.ext = extension(e.name);
-  e.isImg = isImage(e.ext);
-  e.isText = isText(e.ext);
-  e.isAud = isAudio(e.ext);
-  e.isVid = isVideo(e.ext);
-  e.isPdfFile = isPdf(e.ext);
+  std::string ext = extension(e.name);
+  e.isImg = isImage(ext);
+  e.isText = isText(ext);
+  e.isAud = isAudio(ext);
+  e.isVid = isVideo(ext);
+  e.isPdfFile = isPdf(ext);
   e.isKnownText = isKnownTextFile(e.name);
 }
 
@@ -289,37 +378,154 @@ void appendCursor(std::string &out, int r, int c) {
   out += 'H';
 }
 
+int utf8CharLen(unsigned char c) {
+  if (c < 0x80)
+    return 1;
+  if ((c & 0xE0) == 0xC0)
+    return 2;
+  if ((c & 0xF0) == 0xE0)
+    return 3;
+  if ((c & 0xF8) == 0xF0)
+    return 4;
+  return 1;
+}
+
+int displayWidth(const std::string &str) {
+  int w = 0;
+  for (size_t i = 0; i < str.size();) {
+    unsigned char c = (unsigned char)str[i];
+    int len = utf8CharLen(c);
+    if (i + len > str.size())
+      len = 1;
+    if (c >= 0x20 && c != 0x7f)
+      w++;
+    i += len;
+  }
+  return w;
+}
+
+size_t prefixBytesForWidth(const std::string &str, int max_width) {
+  int w = 0;
+  size_t i = 0;
+  while (i < str.size() && w < max_width) {
+    unsigned char c = (unsigned char)str[i];
+    int len = utf8CharLen(c);
+    if (i + len > str.size())
+      len = 1;
+    int cw = (c >= 0x20 && c != 0x7f) ? 1 : 0;
+    if (w + cw > max_width)
+      break;
+    w += cw;
+    i += len;
+  }
+  return i;
+}
+
+void appendTruncate(std::string &out, const std::string &str, int width) {
+  if (width <= 0)
+    return;
+  int len = displayWidth(str);
+  if (len > width) {
+    if (width > 3) {
+      out.append(str.data(), prefixBytesForWidth(str, width - 3));
+      out.append("...");
+    } else {
+      out.append(str.data(), prefixBytesForWidth(str, width));
+    }
+  } else {
+    out.append(str);
+  }
+}
+
 void appendPadTruncate(std::string &out, const std::string &str, int width) {
   if (width <= 0)
     return;
-  int len = str.length();
+  int len = displayWidth(str);
   if (len > width) {
-    if (width > 3) {
-      out.append(str.data(), width - 3);
-      out.append("...");
-    } else {
-      out.append(str.data(), width);
-    }
+    appendTruncate(out, str, width);
   } else {
     out.append(str);
     out.append(width - len, ' ');
   }
 }
 
-void appendTruncate(std::string &out, const std::string &str, int width) {
-  if (width <= 0)
-    return;
-  int len = str.length();
-  if (len > width) {
-    if (width > 3) {
-      out.append(str.data(), width - 3);
-      out.append("...");
-    } else {
-      out.append(str.data(), width);
-    }
-  } else {
-    out.append(str);
+void appendHLine(std::string &out, int count) {
+  static const std::string line = [] {
+    std::string s;
+    for (int i = 0; i < 1024; ++i)
+      s += "─";
+    return s;
+  }();
+  while (count > 0) {
+    int n = std::min(count, 1024);
+    out.append(line.data(), n * 3);
+    count -= n;
   }
+}
+
+void appendEntryName(std::string &out, const Entry &e, int width, bool pad) {
+  if (!e.dir) {
+    if (pad)
+      appendPadTruncate(out, e.name, width);
+    else
+      appendTruncate(out, e.name, width);
+    return;
+  }
+  std::string s = e.name;
+  s.push_back('/');
+  if (pad)
+    appendPadTruncate(out, s, width);
+  else
+    appendTruncate(out, s, width);
+}
+
+void appendFileHelp(std::string &out, const Entry &e, int line, int width) {
+  static const char *img[] = {
+      "Imagen", "────────────────────", "ENTER", "Abre con wachar",
+      "",       "m",                    "Marca para mover", "",
+      "c",      "Marca para copiar",    "",      "p",
+      "Pegar",  "",                     ":r",    "Renombrar",
+      "",       ":d",                   "Eliminar", "",
+      "/",      "Buscar",               "",      "q",
+      "Salir"};
+  static const char *media[] = {
+      "Multimedia", "────────────────────", "ENTER", "Abre con mpv",
+      "",           "m",                    "Marca para mover", "",
+      "c",          "Marca para copiar",    "",      "p",
+      "Pegar",      "",                     ":r",    "Renombrar",
+      "",           ":d",                   "Eliminar", "",
+      "/",          "Buscar",               "",      "q",
+      "Salir"};
+  static const char *pdf[] = {
+      "Documento PDF", "────────────────────", "ENTER", "Abre con zathura",
+      "",              "m",                    "Marca para mover", "",
+      "c",             "Marca para copiar",    "",      "p",
+      "Pegar",         "",                     ":r",    "Renombrar",
+      "",              ":d",                   "Eliminar", "",
+      "/",             "Buscar",               "",      "q",
+      "Salir"};
+  static const char *other[] = {
+      "Archivo", "────────────────────", "ENTER", "Sin visor",
+      "",        "m",                    "Marca para mover", "",
+      "c",       "Marca para copiar",    "",      "p",
+      "Pegar",   "",                     ":r",    "Renombrar",
+      "",        ":d",                   "Eliminar", "",
+      "/",       "Buscar",               "",      "q",
+      "Salir"};
+  const char *const *arr = other;
+  size_t count = sizeof(other) / sizeof(other[0]);
+  if (e.isImg) {
+    arr = img;
+    count = sizeof(img) / sizeof(img[0]);
+  } else if (e.isAud || e.isVid) {
+    arr = media;
+    count = sizeof(media) / sizeof(media[0]);
+  } else if (e.isPdfFile) {
+    arr = pdf;
+    count = sizeof(pdf) / sizeof(pdf[0]);
+  }
+  if (line >= 0 && (size_t)line < count)
+    appendTruncate(out, arr[line], width);
 }
 
 // --- POSIX System Implementations ---
@@ -328,17 +534,34 @@ int copy_file_posix(const char *src, const char *dst) {
   if (in_fd < 0)
     return -1;
   struct stat st;
-  fstat(in_fd, &st);
-  int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode);
+  if (fstat(in_fd, &st) != 0) {
+    close(in_fd);
+    return -1;
+  }
+  int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
   if (out_fd < 0) {
     close(in_fd);
     return -1;
   }
   off_t offset = 0;
-  sendfile(out_fd, in_fd, &offset, st.st_size);
+  off_t remaining = st.st_size;
+  bool ok = true;
+  while (remaining > 0) {
+    ssize_t n = sendfile(out_fd, in_fd, &offset, remaining);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      ok = false;
+      break;
+    }
+    if (n == 0)
+      break;
+    remaining -= n;
+  }
   close(in_fd);
-  close(out_fd);
-  return 0;
+  if (close(out_fd) != 0)
+    ok = false;
+  return ok ? 0 : -1;
 }
 
 void copy_dir_posix(const std::string &src, const std::string &dst) {
@@ -373,6 +596,13 @@ void copy_dir_posix(const std::string &src, const std::string &dst) {
 }
 
 void remove_all_posix(const std::string &path) {
+  struct stat st;
+  if (lstat(path.c_str(), &st) != 0)
+    return;
+  if (!S_ISDIR(st.st_mode)) {
+    unlink(path.c_str());
+    return;
+  }
   DIR *dir = opendir(path.c_str());
   if (!dir)
     return;
@@ -381,9 +611,9 @@ void remove_all_posix(const std::string &path) {
     if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
       continue;
     std::string p = join(path, d->d_name);
-    struct stat st;
-    if (!lstat(p.c_str(), &st)) {
-      if (S_ISDIR(st.st_mode))
+    struct stat child;
+    if (lstat(p.c_str(), &child) == 0) {
+      if (S_ISDIR(child.st_mode))
         remove_all_posix(p);
       else
         unlink(p.c_str());
@@ -393,28 +623,31 @@ void remove_all_posix(const std::string &path) {
   rmdir(path.c_str());
 }
 
+void fillEntryFromStat(Entry &e, const struct stat &st) {
+  e.size = st.st_size;
+  e.mtime = st.st_mtime;
+  if (S_ISLNK(st.st_mode)) {
+    e.link = true;
+    struct stat tgt;
+    if (stat(e.path.c_str(), &tgt) == 0) {
+      e.dir = S_ISDIR(tgt.st_mode);
+      e.exec = (tgt.st_mode & S_IXUSR) && !e.dir;
+      e.size = tgt.st_size;
+      e.mtime = tgt.st_mtime;
+    }
+  } else {
+    e.dir = S_ISDIR(st.st_mode);
+    e.exec = (st.st_mode & S_IXUSR) && !e.dir;
+  }
+}
+
 Entry createEntryFromPath(const std::string &path) {
   Entry e;
   e.name = basename(path);
   e.path = path;
   struct stat st;
-  if (lstat(path.c_str(), &st) == 0) {
-    e.size = st.st_size;
-    e.mtime = st.st_mtime;
-    if (S_ISLNK(st.st_mode)) {
-      e.link = true;
-      struct stat tgt;
-      if (stat(path.c_str(), &tgt) == 0) {
-        e.dir = S_ISDIR(tgt.st_mode);
-        e.exec = (tgt.st_mode & S_IXUSR) && !e.dir;
-        e.size = tgt.st_size;
-        e.mtime = tgt.st_mtime;
-      }
-    } else {
-      e.dir = S_ISDIR(st.st_mode);
-      e.exec = (st.st_mode & S_IXUSR) && !e.dir;
-    }
-  }
+  if (lstat(path.c_str(), &st) == 0)
+    fillEntryFromStat(e, st);
   populatePrecomputed(e);
   return e;
 }
@@ -427,8 +660,12 @@ void disableRaw() {
 }
 
 void enableRaw() {
+  static bool atexitSet = false;
   tcgetattr(STDIN_FILENO, &orig);
-  atexit(disableRaw);
+  if (!atexitSet) {
+    atexit(disableRaw);
+    atexitSet = true;
+  }
   termios raw = orig;
   raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
   raw.c_oflag &= ~(OPOST);
@@ -440,8 +677,15 @@ void enableRaw() {
 }
 
 void updateSize() {
-  winsize ws;
-  ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws);
+  winsize ws{};
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_row == 0 ||
+      ws.ws_col == 0) {
+    if (rows == 0) {
+      rows = 24;
+      cols = 80;
+    }
+    return;
+  }
   if (rows != ws.ws_row || cols != ws.ws_col)
     force_redraw = true;
   rows = ws.ws_row;
@@ -492,40 +736,25 @@ bool cmp(const Entry &a, const Entry &b) {
   return a.name < b.name;
 }
 
-std::vector<Entry> readDir(const std::string &path) {
+std::vector<Entry> readDirRaw(const std::string &path) {
   std::vector<Entry> res;
   DIR *dir = opendir(path.c_str());
   if (!dir)
     return res;
 
-  res.reserve(4096);
+  res.reserve(64);
   dirent *d;
   while ((d = readdir(dir))) {
-    if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
-      continue;
-    if (!showHidden && d->d_name[0] == '.')
+    if (d->d_name[0] == '.' &&
+        (d->d_name[1] == '\0' ||
+         (d->d_name[1] == '.' && d->d_name[2] == '\0')))
       continue;
     Entry e;
     e.name = d->d_name;
     e.path = join(path, e.name);
     struct stat st;
-    if (lstat(e.path.c_str(), &st) == 0) {
-      e.size = st.st_size;
-      e.mtime = st.st_mtime;
-      if (S_ISLNK(st.st_mode)) {
-        e.link = true;
-        struct stat tgt;
-        if (stat(e.path.c_str(), &tgt) == 0) {
-          e.dir = S_ISDIR(tgt.st_mode);
-          e.exec = (tgt.st_mode & S_IXUSR) && !e.dir;
-          e.size = tgt.st_size;
-          e.mtime = tgt.st_mtime;
-        }
-      } else {
-        e.dir = S_ISDIR(st.st_mode);
-        e.exec = (st.st_mode & S_IXUSR) && !e.dir;
-      }
-    }
+    if (lstat(e.path.c_str(), &st) == 0)
+      fillEntryFromStat(e, st);
     populatePrecomputed(e);
     res.push_back(std::move(e));
   }
@@ -534,55 +763,44 @@ std::vector<Entry> readDir(const std::string &path) {
   return res;
 }
 
+const std::vector<Entry> &getDirListing(const std::string &path) {
+  auto it = dirCache.find(path);
+  if (it != dirCache.end())
+    return it->second;
+  if (dirCache.size() >= DIR_CACHE_MAX)
+    dirCache.clear();
+  auto [inserted, _] = dirCache.emplace(path, readDirRaw(path));
+  return inserted->second;
+}
+
+void invalidateDirCache() { dirCache.clear(); }
+
+std::vector<Entry> readDir(const std::string &path) {
+  const auto &all = getDirListing(path);
+  if (showHidden)
+    return all;
+  std::vector<Entry> res;
+  res.reserve(all.size());
+  for (const auto &e : all) {
+    if (!e.name.empty() && e.name[0] != '.')
+      res.push_back(e);
+  }
+  return res;
+}
+
 std::vector<Entry> readPreviewDir(const std::string &path, int max_items) {
   std::vector<Entry> res;
-  DIR *dir = opendir(path.c_str());
-  if (!dir)
+  if (max_items <= 0)
     return res;
-
-  std::vector<std::string> names;
-  names.reserve(4096);
-  dirent *d;
-  while ((d = readdir(dir))) {
-    if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
+  const auto &all = getDirListing(path);
+  res.reserve(std::min(all.size(), (size_t)max_items));
+  for (const auto &e : all) {
+    if (!showHidden && !e.name.empty() && e.name[0] == '.')
       continue;
-    if (!showHidden && d->d_name[0] == '.')
-      continue;
-    names.push_back(d->d_name);
+    res.push_back(e);
+    if (res.size() >= (size_t)max_items)
+      break;
   }
-  closedir(dir);
-
-  std::sort(names.begin(), names.end());
-  if (names.size() > (size_t)max_items)
-    names.resize(max_items);
-
-  res.reserve(names.size());
-  for (const auto &name : names) {
-    Entry e;
-    e.name = name;
-    e.path = join(path, name);
-    struct stat st;
-    if (lstat(e.path.c_str(), &st) == 0) {
-      e.size = st.st_size;
-      e.mtime = st.st_mtime;
-      if (S_ISLNK(st.st_mode)) {
-        e.link = true;
-        struct stat tgt;
-        if (stat(e.path.c_str(), &tgt) == 0) {
-          e.dir = S_ISDIR(tgt.st_mode);
-          e.exec = (tgt.st_mode & S_IXUSR) && !e.dir;
-          e.size = tgt.st_size;
-          e.mtime = tgt.st_mtime;
-        }
-      } else {
-        e.dir = S_ISDIR(st.st_mode);
-        e.exec = (st.st_mode & S_IXUSR) && !e.dir;
-      }
-    }
-    populatePrecomputed(e);
-    res.push_back(std::move(e));
-  }
-  std::sort(res.begin(), res.end(), cmp);
   return res;
 }
 
@@ -611,9 +829,12 @@ void clear() {
 void drawPath(std::string &out) {
   std::string s = cwd;
   const char *home = getenv("HOME");
-  if (home) {
+  if (home && home[0]) {
     std::string h = home;
-    if (s.rfind(h, 0) == 0)
+    while (h.size() > 1 && h.back() == '/')
+      h.pop_back();
+    if (s == h || (s.rfind(h, 0) == 0 && s.size() > h.size() &&
+                   s[h.size()] == '/'))
       s = "~" + s.substr(h.size());
   }
   int max_len = cols - 4;
@@ -627,8 +848,7 @@ void drawPath(std::string &out) {
 
   appendCursor(out, 2, 1);
   out += "\x1b[90m";
-  for (int i = 0; i < cols; i++)
-    out += "─";
+  appendHLine(out, cols);
   out += "\x1b[0m\x1b[K";
 }
 
@@ -690,7 +910,7 @@ void drawEntries(std::string &out, bool partial) {
       appendCursor(out, row, 2);
       if (cwd != "/" && i + parentScroll < parentEntries.size()) {
         auto &e = parentEntries[i + parentScroll];
-        std::string color = "\x1b[38;5;250m";
+        const char *color = "\x1b[38;5;250m";
         if (e.dir)
           color = "\x1b[1;37m";
         else if (e.link)
@@ -699,10 +919,9 @@ void drawEntries(std::string &out, bool partial) {
           color = "\x1b[1;32m";
 
         if (i + parentScroll == parentSelected)
-          out += "\x1b[7m" + color;
-        else
-          out += color;
-        appendPadTruncate(out, e.dir ? e.name + "/" : e.name, w1 - 2);
+          out += "\x1b[7m";
+        out += color;
+        appendEntryName(out, e, w1 - 2, true);
         out += "\x1b[0m";
       } else {
         out.append(w1 - 2, ' ');
@@ -719,7 +938,7 @@ void drawEntries(std::string &out, bool partial) {
 
       if (i + scroll < entries.size()) {
         auto &e = entries[i + scroll];
-        std::string color = "\x1b[0m";
+        const char *color = "\x1b[0m";
         if (e.dir)
           color = "\x1b[1;34m";
         else if (e.link)
@@ -732,24 +951,26 @@ void drawEntries(std::string &out, bool partial) {
         else
           out += color;
 
-        std::string extra_info = "";
+        std::string extra_info;
         if (infoMode == INFO_SIZE) {
-          extra_info = getEntrySizeString(e);
+          extra_info = getEntrySizeString(e, true);
         } else if (infoMode == INFO_DATE && !e.dir) {
           extra_info = formatDate(e.mtime);
         }
 
-        if (!extra_info.empty() && c_width > (int)extra_info.length() + 2) {
-          int name_width = c_width - extra_info.length() - 1;
-          appendPadTruncate(out, e.dir ? e.name + "/" : e.name, name_width);
+        int extra_w = extra_info.empty() ? 0 : displayWidth(extra_info);
+        if (!extra_info.empty() && c_width > extra_w + 2) {
+          int name_width = c_width - extra_w - 1;
+          appendEntryName(out, e, name_width, true);
 
           if (i + scroll == selected) {
-            out += " \x1b[35;47m" + extra_info;
+            out += " \x1b[35;47m";
           } else {
-            out += " \x1b[35m" + extra_info;
+            out += " \x1b[35m";
           }
+          out += extra_info;
         } else {
-          appendPadTruncate(out, e.dir ? e.name + "/" : e.name, c_width);
+          appendEntryName(out, e, c_width, true);
         }
         out += "\x1b[0m";
       } else {
@@ -774,7 +995,7 @@ void drawEntries(std::string &out, bool partial) {
         if (e.dir) {
           if (i < (int)childEntries.size()) {
             auto &ce = childEntries[i];
-            std::string color = "\x1b[0m";
+            const char *color = "\x1b[0m";
             if (ce.dir)
               color = "\x1b[1;34m";
             else if (ce.link)
@@ -782,95 +1003,11 @@ void drawEntries(std::string &out, bool partial) {
             else if (ce.exec)
               color = "\x1b[1;32m";
             out += color;
-            appendTruncate(out, ce.dir ? ce.name + "/" : ce.name, r_width);
+            appendEntryName(out, ce, r_width, false);
             out += "\x1b[0m";
           }
-        } else {
-          if (!e.isText && !e.isKnownText) {
-            std::vector<std::string> fileHelp;
-            if (e.isImg) {
-              fileHelp = {"Imagen",
-                          "────────────────────",
-                          "ENTER",
-                          "Abre con wachar",
-                          "",
-                          "m",
-                          "Marca para mover",
-                          "",
-                          "c",
-                          "Marca para copiar",
-                          "",
-                          "p",
-                          "Pegar",
-                          "",
-                          ":r",
-                          "Renombrar",
-                          "",
-                          ":d",
-                          "Eliminar",
-                          "",
-                          "/",
-                          "Buscar",
-                          "",
-                          "q",
-                          "Salir"};
-            } else if (e.isAud || e.isVid) {
-              fileHelp = {"Multimedia",
-                          "────────────────────",
-                          "ENTER",
-                          "Abre con mpv",
-                          "",
-                          "m",
-                          "Marca para mover",
-                          "",
-                          "c",
-                          "Marca para copiar",
-                          "",
-                          "p",
-                          "Pegar",
-                          "",
-                          ":r",
-                          "Renombrar",
-                          "",
-                          ":d",
-                          "Eliminar",
-                          "",
-                          "/",
-                          "Buscar",
-                          "",
-                          "q",
-                          "Salir"};
-            } else if (e.isPdfFile) {
-              fileHelp = {"Documento PDF",
-                          "────────────────────",
-                          "ENTER",
-                          "Abre con zathura",
-                          "",
-                          "m",
-                          "Marca para mover",
-                          "",
-                          "c",
-                          "Marca para copiar",
-                          "",
-                          "p",
-                          "Pegar",
-                          "",
-                          ":r",
-                          "Renombrar",
-                          "",
-                          ":d",
-                          "Eliminar",
-                          "",
-                          "/",
-                          "Buscar",
-                          "",
-                          "q",
-                          "Salir"};
-            }
-            if (i < (int)fileHelp.size()) {
-              appendTruncate(out, fileHelp[i], r_width);
-            }
-          }
+        } else if (!e.isText && !e.isKnownText) {
+          appendFileHelp(out, e, i, r_width);
         }
       }
     }
@@ -886,48 +1023,59 @@ void drawEntries(std::string &out, bool partial) {
       if (e.path != cached_preview_path) {
         cached_preview_path = e.path;
         cached_preview_lines.clear();
-        int fd = open(e.path.c_str(), O_RDONLY);
-        if (fd != -1) {
-          char buf[8192];
-          ssize_t n = read(fd, buf, sizeof(buf));
-          close(fd);
-          if (n > 0) {
-            std::string cur;
-            for (ssize_t b = 0;
-                 b < n && cached_preview_lines.size() < (size_t)visible; b++) {
-              if (buf[b] == '\n') {
-                cached_preview_lines.push_back(cur);
-                cur.clear();
-              } else if (buf[b] != '\r') {
-                cur += buf[b];
+        auto it = previewCache.find(e.path);
+        bool valid = it != previewCache.end() &&
+                     it->second.mtime == e.mtime && it->second.size == e.size;
+        if (!valid) {
+          if (previewCache.size() >= PREVIEW_CACHE_MAX)
+            previewCache.clear();
+          PreviewCacheEntry pc;
+          pc.mtime = e.mtime;
+          pc.size = e.size;
+          int fd = open(e.path.c_str(), O_RDONLY);
+          if (fd != -1) {
+            char buf[8192];
+            ssize_t n = read(fd, buf, sizeof(buf));
+            close(fd);
+            if (n > 0) {
+              size_t limit = std::min((size_t)n, PREVIEW_MAX_BYTES);
+              std::string cur;
+              for (size_t b = 0; b < limit &&
+                                 pc.lines.size() < PREVIEW_MAX_LINES;
+                   b++) {
+                if (buf[b] == '\n') {
+                  pc.lines.push_back(cur);
+                  cur.clear();
+                } else if (buf[b] != '\r') {
+                  cur += buf[b];
+                }
               }
-            }
-            if (!cur.empty() && cached_preview_lines.size() < (size_t)visible) {
-              cached_preview_lines.push_back(cur);
+              if (!cur.empty() && pc.lines.size() < PREVIEW_MAX_LINES)
+                pc.lines.push_back(cur);
             }
           }
+          it = previewCache.emplace(e.path, std::move(pc)).first;
         }
+        cached_preview_lines = it->second.lines;
       }
 
       for (size_t l = 0; l < cached_preview_lines.size() && l < (size_t)visible;
            l++) {
         appendCursor(out, l + 3, r_start);
 
-        std::string num_str;
-        appendInt(num_str, l + 1);
+        char num_buf[16];
+        auto [p, ec] = std::to_chars(num_buf, num_buf + sizeof(num_buf), l + 1);
+        int num_len = (int)(p - num_buf);
+        int pad = 3 - num_len;
 
-        std::string pfx;
-        int pad = 3 - (int)num_str.length();
+        out += "\x1b[90m";
         if (pad > 0)
-          pfx.append(pad, ' ');
-        pfx += num_str + " │ ";
-
-        // 3 dígitos numéricos + 1 espacio + 1 barra + 1 espacio = 6 de ancho
-        // visual
-        int w = r_width - 6;
-
-        out += "\x1b[90m" + pfx + "\x1b[0m";
-        appendTruncate(out, cached_preview_lines[l], w > 0 ? w : 0);
+          out.append(pad, ' ');
+        out.append(num_buf, num_len);
+        out += " │ \x1b[0m";
+        appendTruncate(out, cached_preview_lines[l],
+                       r_width > 6 ? r_width - 6 : 0);
+        out += "\x1b[K";
       }
     }
   }
@@ -936,21 +1084,31 @@ void drawEntries(std::string &out, bool partial) {
 void drawStatus(std::string &out) {
   appendCursor(out, rows - 2, 1);
   out += "\x1b[90m";
-  for (int i = 0; i < cols; i++)
-    out += "─";
+  appendHLine(out, cols);
   out += "\x1b[0m\x1b[K";
 
   appendCursor(out, rows - 1, 1);
   out += "\x1b[K";
   if (!entries.empty()) {
     auto &e = entries[selected];
-    std::string info = "  Tamaño: " + getEntrySizeString(e) +
-                       "  │  Modificado: " + formatDate(e.mtime);
-    out += "\x1b[35m" + info + "\x1b[0m";
+    std::string date = formatDate(e.mtime);
+    std::string info = "  Tamaño: " +
+                       getEntrySizeString(e, infoMode == INFO_SIZE) +
+                       "  │  Modificado: " + date;
+    out += "\x1b[35m";
+    appendTruncate(out, info, cols);
+    out += "\x1b[0m";
   }
 
   appendCursor(out, rows, 1);
   out += "\x1b[K";
+
+  if (confirmMode) {
+    out += "\x1b[1;33m  ";
+    appendTruncate(out, confirmPrompt, std::max(1, cols - 2));
+    out += "\x1b[0m";
+    return;
+  }
 
   std::string left = "  ";
   if (commandMode) {
@@ -961,7 +1119,6 @@ void drawStatus(std::string &out) {
   } else {
     left += "NORMAL";
   }
-  out += "\x1b[1m" + left + "\x1b[0m";
 
   std::string right;
   appendInt(right, entries.empty() ? 0 : selected + 1);
@@ -969,20 +1126,29 @@ void drawStatus(std::string &out) {
   appendInt(right, entries.size());
   right += "  ";
 
-  int right_pos = cols - right.length() + 1;
+  int right_w = displayWidth(right);
+  int right_pos = cols - right_w + 1;
   if (right_pos < 1)
     right_pos = 1;
 
-  std::string mid = "";
+  int max_left = std::max(0, right_pos - 2);
+  out += "\x1b[1m";
+  appendTruncate(out, left, max_left);
+  out += "\x1b[0m";
+
+  std::string mid;
   if (clip.active)
     mid = (clip.move ? "[MOVE] " : "[COPY] ") + basename(clip.path);
 
   if (!mid.empty()) {
-    int mid_pos = (cols / 2) - (mid.length() / 2);
-    if (mid_pos > (int)left.length() + 2 &&
-        mid_pos + (int)mid.length() < right_pos) {
+    int mid_w = displayWidth(mid);
+    int mid_pos = (cols / 2) - (mid_w / 2);
+    int left_w = std::min(displayWidth(left), max_left);
+    if (mid_pos > left_w + 2 && mid_pos + mid_w < right_pos) {
       appendCursor(out, rows, mid_pos);
-      out += "\x1b[33m" + mid + "\x1b[0m";
+      out += "\x1b[33m";
+      appendTruncate(out, mid, cols - mid_pos);
+      out += "\x1b[0m";
     }
   }
   appendCursor(out, rows, right_pos);
@@ -991,23 +1157,54 @@ void drawStatus(std::string &out) {
 
 void drawHelp(std::string &out) {
   out += "\x1b[H\x1b[2J";
-  out += "\x1b[1;1H\x1b[1m  AYUDA\x1b[0m\r\n";
-  out += "\x1b[2;1H\x1b[90m";
-  for (int i = 0; i < cols; i++)
-    out += "─";
-  out += "\x1b[0m\x1b[K\x1b[3;1H\r\n  NAVEGACIÓN\r\n\r\n";
-  out += "  ↑ ↓     Mover selección\r\n  ←       Volver\r\n  →       Entrar "
-         "directorio\r\n  ENTER   Abrir archivo\r\n\r\n";
-  out += "  COMANDOS\r\n\r\n  :       Entrar en modo comando\r\n  :n      "
-         "Crear archivo\r\n  :r      Renombrar\r\n  :d      Eliminar\r\n";
-  out += "  m       Mover\r\n  c       Copiar\r\n  p       Pegar elemento "
-         "marcado\r\n  /       Buscar recursivamente\r\n  //      Buscar desde "
-         "origen\r\n";
-  out += "  u       Ver última fecha de modificación\r\n  s       Ver tamaño "
-         "(suma recursiva en carpetas)\r\n";
-  out += "  h       Mostrar/Ocultar archivos ocultos\r\n";
-  out += "  q       Salir\r\n  ESC     Cancelar\r\n\r\n";
-  out += "  PROGRAMAS UTILIZADOS\r\n\r\n";
+  int r = 1;
+  auto line = [&](const std::string &text, const char *color = nullptr) {
+    if (r > rows)
+      return;
+    appendCursor(out, r++, 1);
+    out += "\x1b[K";
+    if (color)
+      out += color;
+    appendTruncate(out, text, cols - 1);
+    if (color)
+      out += "\x1b[0m";
+  };
+  line("  AYUDA", "\x1b[1m");
+  {
+    appendCursor(out, r++, 1);
+    out += "\x1b[90m";
+    appendHLine(out, cols);
+    out += "\x1b[0m\x1b[K";
+  }
+  line("");
+  line("  NAVEGACIÓN");
+  line("");
+  line("  ↑ ↓     Mover selección");
+  line("  ←       Volver");
+  line("  →       Entrar directorio");
+  line("  ENTER   Abrir archivo");
+  line("");
+  line("  COMANDOS");
+  line("");
+  line("  :       Entrar en modo comando");
+  line("  :n      Crear archivo");
+  line("  :r      Renombrar");
+  line("  :d      Eliminar (pide confirmación)");
+  line("  m       Mover");
+  line("  c       Copiar");
+  line("  p       Pegar elemento marcado");
+  line("  /       Buscar recursivamente");
+  line("  //      Buscar desde origen");
+  line("  u       Ver última fecha de modificación");
+  line("  s       Ver tamaño (suma recursiva en carpetas)");
+  line("  h       Mostrar/Ocultar archivos ocultos");
+  line("  r       Recargar directorio");
+  line("  ?       Ver esta ayuda");
+  line("  q       Salir");
+  line("  ESC     Cancelar");
+  line("");
+  line("  PROGRAMAS UTILIZADOS");
+  line("");
   const char *progs[][2] = {
       {"Texto", "nvim"},   {"C/C++", "nvim"},      {"Markdown", "nvim"},
       {"JSON", "nvim"},    {"YAML", "nvim"},       {"XML", "nvim"},
@@ -1015,11 +1212,9 @@ void drawHelp(std::string &out) {
       {"LICENSE", "nvim"}, {"Imágenes", "wachar"}, {"PDF", "zathura"},
       {"Vídeo", "mpv"},    {"Audio", "mpv"}};
   for (const auto &p : progs) {
-    out += "  ";
-    out += p[0];
-    out += "\r\n    ";
-    out += p[1];
-    out += "\r\n\r\n";
+    line(std::string("  ") + p[0]);
+    line(std::string("    ") + p[1]);
+    line("");
   }
 }
 
@@ -1054,6 +1249,8 @@ void refresh() {
 }
 
 void clearClipboard() {
+  if (!clip.active)
+    return;
   clip.active = false;
   clip.move = false;
   clip.path.clear();
@@ -1061,6 +1258,9 @@ void clearClipboard() {
 }
 
 void reload() {
+  invalidateDirCache();
+  invalidateSizeCache();
+  previewCache.clear();
   load();
   if (entries.empty()) {
     selected = 0;
@@ -1071,11 +1271,32 @@ void reload() {
     selected = entries.size() - 1;
 }
 
+bool isInsidePath(const std::string &parent, const std::string &child) {
+  if (parent == "/")
+    return child.size() > 1 && child[0] == '/';
+  return child.size() > parent.size() &&
+         child.compare(0, parent.size(), parent) == 0 &&
+         child[parent.size()] == '/';
+}
+
+int copy_symlink_posix(const std::string &src, const std::string &dst) {
+  char buf[PATH_MAX];
+  ssize_t len = readlink(src.c_str(), buf, sizeof(buf) - 1);
+  if (len <= 0)
+    return -1;
+  buf[len] = '\0';
+  return symlink(buf, dst.c_str());
+}
+
 void paste() {
   if (!clip.active)
     return;
   std::string dst = join(cwd, basename(clip.path));
   if (clip.path == dst || access(dst.c_str(), F_OK) == 0)
+    return;
+
+  struct stat st;
+  if (lstat(clip.path.c_str(), &st) != 0)
     return;
 
   bool success = false;
@@ -1084,18 +1305,20 @@ void paste() {
       success = true;
       clearClipboard();
     }
+  } else if (S_ISLNK(st.st_mode)) {
+    success = copy_symlink_posix(clip.path, dst) == 0;
+  } else if (S_ISDIR(st.st_mode)) {
+    if (isInsidePath(clip.path, dst))
+      return;
+    copy_dir_posix(clip.path, dst);
+    success = true;
   } else {
-    struct stat st;
-    if (stat(clip.path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-      copy_dir_posix(clip.path, dst);
-      success = true;
-    } else {
-      if (copy_file_posix(clip.path.c_str(), dst.c_str()) == 0)
-        success = true;
-    }
+    success = copy_file_posix(clip.path.c_str(), dst.c_str()) == 0;
   }
 
   if (success) {
+    invalidateDirCache();
+    invalidateSizeCache();
     entries.push_back(createEntryFromPath(dst));
     std::sort(entries.begin(), entries.end(), cmp);
     for (size_t i = 0; i < entries.size(); ++i) {
@@ -1117,11 +1340,18 @@ bool recSearch(std::string &path_buf, size_t rel_idx, const std::string &query,
   size_t orig_len = path_buf.size();
 
   while ((d = readdir(dir))) {
-    if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
+    if (d->d_name[0] == '.' &&
+        (d->d_name[1] == '\0' ||
+         (d->d_name[1] == '.' && d->d_name[2] == '\0')))
       continue;
 
-    path_buf.push_back('/');
+    if (path_buf.empty() || path_buf.back() != '/')
+      path_buf.push_back('/');
     path_buf.append(d->d_name);
+    if (skipSizePath(path_buf)) {
+      path_buf.resize(orig_len);
+      continue;
+    }
 
     const char *rel_path = path_buf.c_str() + rel_idx;
     if (strstr(rel_path, query.c_str())) {
@@ -1130,8 +1360,12 @@ bool recSearch(std::string &path_buf, size_t rel_idx, const std::string &query,
       return true;
     }
 
-    struct stat st;
-    if (lstat(path_buf.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+    bool is_dir = d->d_type == DT_DIR;
+    if (!is_dir && d->d_type == DT_UNKNOWN) {
+      struct stat st;
+      is_dir = lstat(path_buf.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    }
+    if (is_dir) {
       if (recSearch(path_buf, rel_idx, query, result)) {
         closedir(dir);
         return true;
@@ -1169,7 +1403,29 @@ void search() {
                       : (entries[selected].dir ? entries[selected].path : cwd);
   std::string search_root = orig_search_root;
   bool double_slash = false;
+  bool in_orig = true;
   force_redraw = true;
+
+  auto clampScroll = [&]() {
+    int visible = rows - 5;
+    if (selected >= entries.size())
+      selected = entries.empty() ? 0 : entries.size() - 1;
+    if (selected < scroll)
+      scroll = selected;
+    if (selected >= scroll + (size_t)visible)
+      scroll = selected - visible + 1;
+  };
+  auto restoreOrig = [&]() {
+    if (!in_orig) {
+      if (cwd != orig_cwd && chdir(orig_cwd.c_str()) == 0) {
+        updateCwd();
+        load();
+      }
+      in_orig = true;
+    }
+    selected = orig_selected;
+    clampScroll();
+  };
 
   while (true) {
     commandMode = true;
@@ -1182,15 +1438,7 @@ void search() {
     if (k == KEY_ESC) {
       commandMode = false;
       command.clear();
-      if (cwd != orig_cwd && chdir(orig_cwd.c_str()) == 0) {
-        updateCwd();
-        load();
-      }
-      selected = orig_selected;
-      if (selected < scroll)
-        scroll = selected;
-      if (selected >= scroll + rows - 5)
-        scroll = selected - (rows - 5) + 1;
+      restoreOrig();
       force_redraw = true;
       return;
     }
@@ -1220,36 +1468,34 @@ void search() {
       force_redraw = true;
     }
 
-    if (!text.empty() && force_redraw) {
-      std::string found_path;
-      if (recursiveSearch(search_root, text, found_path)) {
-        std::string dir = dirName(found_path);
-        if (cwd != dir && chdir(dir.c_str()) == 0) {
-          updateCwd();
-          load();
-        }
-        std::string fname = basename(found_path);
-        for (size_t i = 0; i < entries.size(); i++) {
-          if (entries[i].name == fname) {
-            selected = i;
-            if (selected < scroll)
-              scroll = selected;
-            if (selected >= scroll + rows - 5)
-              scroll = selected - (rows - 5) + 1;
-            break;
+    if (force_redraw) {
+      if (!text.empty()) {
+        std::string found_path;
+        if (recursiveSearch(search_root, text, found_path)) {
+          std::string dir = dirName(found_path);
+          if (cwd != dir && chdir(dir.c_str()) == 0) {
+            updateCwd();
+            load();
+            in_orig = (cwd == orig_cwd);
           }
+          std::string fname = basename(found_path);
+          size_t found = entries.size();
+          for (size_t i = 0; i < entries.size(); i++) {
+            if (entries[i].name == fname) {
+              found = i;
+              break;
+            }
+          }
+          if (found < entries.size()) {
+            selected = found;
+            clampScroll();
+          }
+        } else {
+          restoreOrig();
         }
+      } else {
+        restoreOrig();
       }
-    } else if (force_redraw) {
-      if (cwd != orig_cwd && chdir(orig_cwd.c_str()) == 0) {
-        updateCwd();
-        load();
-      }
-      selected = orig_selected;
-      if (selected < scroll)
-        scroll = selected;
-      if (selected >= scroll + rows - 5)
-        scroll = selected - (rows - 5) + 1;
     }
   }
 }
@@ -1292,13 +1538,36 @@ void commandInput() {
   }
 }
 
+bool askConfirm(const std::string &prompt) {
+  confirmPrompt = prompt;
+  confirmMode = true;
+  force_redraw = true;
+  while (true) {
+    refresh();
+    int k = readKey();
+    if (k == KEY_NULL)
+      continue;
+    confirmMode = false;
+    confirmPrompt.clear();
+    force_redraw = true;
+    return k == 'y' || k == 'Y';
+  }
+}
+
+bool validName(const std::string &name) {
+  return !name.empty() && name != "." && name != ".." &&
+         name.find('/') == std::string::npos;
+}
+
 void cmdNew(const std::string &name) {
-  if (name.empty())
+  if (!validName(name))
     return;
   std::string target = join(cwd, name);
   int fd = open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
   if (fd != -1) {
     close(fd);
+    invalidateDirCache();
+    invalidateSizeCache();
     entries.push_back(createEntryFromPath(target));
     std::sort(entries.begin(), entries.end(), cmp);
     for (size_t i = 0; i < entries.size(); ++i) {
@@ -1312,10 +1581,15 @@ void cmdNew(const std::string &name) {
 }
 
 void cmdRename(const std::string &name) {
-  if (entries.empty() || name.empty())
+  if (entries.empty() || !validName(name) || name == entries[selected].name)
     return;
+  std::string old_path = entries[selected].path;
   std::string target = join(cwd, name);
-  if (rename(entries[selected].path.c_str(), target.c_str()) == 0) {
+  if (access(target.c_str(), F_OK) == 0)
+    return;
+  if (rename(old_path.c_str(), target.c_str()) == 0) {
+    if (clip.active && clip.path == old_path)
+      clip.path = target;
     entries[selected].name = name;
     entries[selected].path = target;
     populatePrecomputed(entries[selected]);
@@ -1326,6 +1600,11 @@ void cmdRename(const std::string &name) {
         break;
       }
     }
+    invalidateDirCache();
+    invalidateSizeCache();
+    previewCache.clear();
+    cached_preview_path.clear();
+    childCachePath.clear();
     force_redraw = true;
   }
 }
@@ -1333,32 +1612,51 @@ void cmdRename(const std::string &name) {
 void cmdDelete() {
   if (entries.empty())
     return;
-  if (entries[selected].dir)
-    remove_all_posix(entries[selected].path);
-  else
-    unlink(entries[selected].path.c_str());
+  const Entry &sel = entries[selected];
+  std::string path = sel.path;
+  std::string name = sel.name;
+  struct stat st;
+  if (lstat(path.c_str(), &st) != 0)
+    return;
+  bool real_dir = S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
+  std::string prompt =
+      real_dir ? "¿Eliminar directorio '" + name + "' y todo su contenido? [y/N] "
+               : "¿Eliminar '" + name + "'? [y/N] ";
+  if (!askConfirm(prompt))
+    return;
 
+  if (real_dir)
+    remove_all_posix(path);
+  else
+    unlink(path.c_str());
+
+  if (clip.active && (clip.path == path || isInsidePath(path, clip.path)))
+    clearClipboard();
   entries.erase(entries.begin() + selected);
   if (selected >= entries.size() && !entries.empty())
     selected = entries.size() - 1;
   else if (entries.empty())
     selected = 0;
+  invalidateDirCache();
+  invalidateSizeCache();
+  previewCache.erase(path);
+  cached_preview_path.clear();
+  childCachePath.clear();
   force_redraw = true;
 }
 
 void runCommand() {
   if (command.empty())
     return;
-  if (command[0] == 'n') {
-    if (command.size() > 2)
-      cmdNew(command.substr(2));
-    return;
-  }
-  if (command[0] == 'r') {
-    if (command.size() > 2)
-      cmdRename(command.substr(2));
-    return;
-  }
+  size_t arg_pos = command.find(' ');
+  auto arg = [&]() -> std::string {
+    if (arg_pos == std::string::npos)
+      return "";
+    size_t p = arg_pos + 1;
+    while (p < command.size() && command[p] == ' ')
+      p++;
+    return command.substr(p);
+  };
   if (command == "d") {
     cmdDelete();
     return;
@@ -1369,6 +1667,14 @@ void runCommand() {
   }
   if (command == "reload") {
     reload();
+    return;
+  }
+  if (command[0] == 'n' && arg_pos == 1) {
+    cmdNew(arg());
+    return;
+  }
+  if (command[0] == 'r' && arg_pos == 1) {
+    cmdRename(arg());
     return;
   }
 }
@@ -1382,6 +1688,10 @@ void launch(const char *prog, const std::string &file) {
   }
   waitpid(pid, nullptr, 0);
   enableRaw();
+  invalidateDirCache();
+  invalidateSizeCache();
+  previewCache.clear();
+  load();
   force_redraw = true;
 }
 
@@ -1492,7 +1802,7 @@ void loop() {
       continue;
 
     if (helpMode) {
-      if (k == 'h' || k == KEY_ESC || k == 'q') {
+      if (k == '?' || k == 'h' || k == KEY_ESC || k == 'q') {
         if (k == 'q')
           running = false;
         helpMode = false;
@@ -1502,6 +1812,10 @@ void loop() {
     }
 
     switch (k) {
+    case '?':
+      helpMode = true;
+      force_redraw = true;
+      break;
     case 'q':
       running = false;
       break;

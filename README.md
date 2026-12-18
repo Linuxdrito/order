@@ -26,8 +26,15 @@
 | Enter | Abrir archivo |
 | / | Buscar |
 | : | Modo comando |
+| :n nombre | Crear archivo |
+| :r nombre | Renombrar |
+| :d | Eliminar (pide confirmación) |
 | c | Copiar |
 | m | Mover |
 | p | Pegar |
+| u | Ver fecha de modificación |
+| s | Ver tamaño |
 | h | Ver ocultos |
+| r | Recargar |
+| ? | Ver ayuda |
 | q | Salir |
